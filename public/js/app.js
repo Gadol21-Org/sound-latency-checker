@@ -187,6 +187,7 @@ const state = {
 
   // Pending promises for worklet & detector
   playbackSeq: 0,
+  lastScheduledChirpStart: null,
   pendingScheduled: new Map(),
   detectionWaiters: [],
   detectorTarget: null,
@@ -426,6 +427,7 @@ function waitForDetection({ target, minSampleIndex, maxSampleIndex = Infinity, t
       target,
       minSampleIndex,
       maxSampleIndex,
+      lastOutOfRange: null,
       resolve: (det) => {
         clearTimeout(waiter.timer);
         resolve(det);
@@ -439,7 +441,9 @@ function waitForDetection({ target, minSampleIndex, maxSampleIndex = Infinity, t
     waiter.timer = setTimeout(() => {
       const idx = state.detectionWaiters.indexOf(waiter);
       if (idx >= 0) state.detectionWaiters.splice(idx, 1);
-      reject(new Error(`Detection timeout waiting for Chirp ${target}`));
+      const err = new Error(`Detection timeout waiting for Chirp ${target}`);
+      if (waiter.lastOutOfRange) err.lastOutOfRange = waiter.lastOutOfRange;
+      reject(err);
     }, timeoutMs);
     state.detectionWaiters.push(waiter);
   });
@@ -488,19 +492,22 @@ function handleWorkerMessage(event) {
     el.meterNoise.textContent = msg.noiseFloor.toFixed(3);
   } else if (msg.type === 'detection') {
     state.scopeMeta.flashFrames = 14;
-    el.lastDetectionLine.textContent = `Detected Chirp ${msg.target} · corr ${msg.correlation.toFixed(3)} · SNR ${msg.snr.toFixed(1)}× · sample ${msg.sampleIndex.toFixed(2)}`;
+    const deltaText =
+      state.lastScheduledChirpStart !== null
+        ? ` · Δ ${formatSignedMs(((msg.sampleIndex - state.lastScheduledChirpStart) / state.sampleRate) * 1000, 1)}`
+        : '';
+    el.lastDetectionLine.textContent = `Detected Chirp ${msg.target} · corr ${msg.correlation.toFixed(3)} · SNR ${msg.snr.toFixed(1)}×${deltaText} · sample ${msg.sampleIndex.toFixed(2)}`;
 
     // Dispatch to matching waiter first
     for (let i = 0; i < state.detectionWaiters.length; i++) {
       const w = state.detectionWaiters[i];
-      if (
-        w.target === msg.target &&
-        msg.sampleIndex >= w.minSampleIndex &&
-        msg.sampleIndex <= w.maxSampleIndex
-      ) {
-        state.detectionWaiters.splice(i, 1);
-        w.resolve(msg);
-        return;
+      if (w.target === msg.target) {
+        if (msg.sampleIndex >= w.minSampleIndex && msg.sampleIndex <= w.maxSampleIndex) {
+          state.detectionWaiters.splice(i, 1);
+          w.resolve(msg);
+          return;
+        }
+        w.lastOutOfRange = msg;
       }
     }
 
@@ -529,29 +536,39 @@ async function enableAudioSession() {
       );
     }
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    ctx = new AudioCtx({ latencyHint: 'interactive' });
-    // Trigger resume inside the user gesture before awaiting the mic permission prompt
-    const resumePromise = ctx.state === 'suspended' ? ctx.resume().catch(() => {}) : Promise.resolve();
-
+    // Call getUserMedia BEFORE creating AudioContext so iOS Safari switches
+    // AVAudioSession to PlayAndRecord before the AudioContext starts, and let
+    // the OS pick the mic's native sample rate instead of forcing 48 kHz.
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
         channelCount: 1,
-        sampleRate: { ideal: ctx.sampleRate },
       },
     });
-
-    await resumePromise;
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
 
     const track = stream.getAudioTracks()[0];
     const settings = track.getSettings ? track.getSettings() : {};
     const label = track.label || 'Default Microphone';
+    const micSampleRate =
+      typeof settings.sampleRate === 'number' && Number.isFinite(settings.sampleRate) && settings.sampleRate >= 8000
+        ? settings.sampleRate
+        : null;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (micSampleRate) {
+      try {
+        ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: micSampleRate });
+      } catch {
+        ctx = new AudioCtx({ latencyHint: 'interactive' });
+      }
+    } else {
+      ctx = new AudioCtx({ latencyHint: 'interactive' });
+    }
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
 
     const warnings = [];
     if (BLUETOOTH_RE.test(label)) {
@@ -568,13 +585,9 @@ async function enableAudioSession() {
         `Browser reported audio processing still enabled (${activeProc.join(', ')}). Results may be filtered.`
       );
     }
-    if (
-      typeof settings.sampleRate === 'number' &&
-      Number.isFinite(settings.sampleRate) &&
-      settings.sampleRate !== ctx.sampleRate
-    ) {
+    if (micSampleRate && micSampleRate !== ctx.sampleRate) {
       warnings.push(
-        `Mic sample rate (${settings.sampleRate} Hz) differs from output (${ctx.sampleRate} Hz); browser resampling may increase drift.`
+        `Mic sample rate (${micSampleRate} Hz) differs from output (${ctx.sampleRate} Hz); browser resampling may increase drift.`
       );
     }
     state.hardwareWarnings = warnings;
@@ -619,6 +632,7 @@ async function enableAudioSession() {
           [msg.samples.buffer]
         );
       } else if (msg.type === 'playback_scheduled') {
+        state.lastScheduledChirpStart = msg.chirpStartSample;
         updateClockAnchor(msg.sampleIndex, msg.contextTime);
         const pending = state.pendingScheduled.get(msg.id);
         if (pending) {
@@ -864,12 +878,12 @@ function connectWebSocket() {
 }
 
 // Calibration & Test Chirp
-function renderCalibrationChips(samplesMs) {
+function renderCalibrationChips(entries) {
   el.calChips.replaceChildren();
-  for (let i = 0; i < samplesMs.length; i++) {
+  for (let i = 0; i < entries.length; i++) {
     const chip = document.createElement('span');
     chip.className = 'cal-chip';
-    chip.textContent = `#${i + 1}: ${samplesMs[i].toFixed(2)} ms`;
+    chip.textContent = entries[i];
     el.calChips.appendChild(chip);
   }
 }
@@ -882,7 +896,8 @@ async function runCalibration({ isDriftCheck = false } = {}) {
 
   const totalChirps = 5;
   const samplesMs = [];
-  renderCalibrationChips([]);
+  const chipLabels = [];
+  renderCalibrationChips(chipLabels);
   el.calProgress.max = totalChirps;
   el.calProgress.value = 0;
   el.calProgressText.textContent = `0 / ${totalChirps}`;
@@ -907,18 +922,22 @@ async function runCalibration({ isDriftCheck = false } = {}) {
         const det = await waitForDetection({
           target: 'A',
           minSampleIndex: sCal - 4,
-          maxSampleIndex: sCal + Math.round(0.45 * state.sampleRate),
-          timeoutMs: 850,
+          maxSampleIndex: sCal + Math.round(0.90 * state.sampleRate),
+          timeoutMs: 1200,
         });
         const delayMs = ((det.sampleIndex - sCal) / state.sampleRate) * 1000;
-        samplesMs.push(Math.max(0, delayMs));
-        renderCalibrationChips(samplesMs);
-      } catch {
-        const chip = document.createElement('span');
-        chip.className = 'cal-chip';
-        chip.textContent = `#${i + 1}: missed`;
-        el.calChips.appendChild(chip);
+        const clamped = Math.max(0, delayMs);
+        samplesMs.push(clamped);
+        chipLabels.push(`#${i + 1}: ${clamped.toFixed(2)} ms`);
+      } catch (err) {
+        if (err?.lastOutOfRange) {
+          const oomMs = ((err.lastOutOfRange.sampleIndex - sCal) / state.sampleRate) * 1000;
+          chipLabels.push(`#${i + 1}: out of range (${formatSignedMs(oomMs, 1)})`);
+        } else {
+          chipLabels.push(`#${i + 1}: missed`);
+        }
       }
+      renderCalibrationChips(chipLabels);
 
       el.calProgress.value = i + 1;
       el.calProgressText.textContent = `${i + 1} / ${totalChirps}`;
@@ -930,8 +949,8 @@ async function runCalibration({ isDriftCheck = false } = {}) {
 
     const stats = computeCalibrationStats(samplesMs);
     if (stats.count === 0) {
-      el.calStabilityLabel.textContent = 'No echo detected — raise speaker volume or check mic';
-      announce('Calibration failed: no chirps detected.', true);
+      el.calStabilityLabel.textContent = 'No valid echo in 0–900 ms window — check volume or reload audio';
+      announce('Calibration failed: no valid chirps detected.', true);
       return;
     }
 
@@ -975,6 +994,7 @@ async function runSingleTestChirp() {
   clearDetectorLockout();
   await sleep(50);
 
+  let sTest = null;
   try {
     const startAt = state.latestSampleIndex + Math.round(0.04 * state.sampleRate);
     const sched = await scheduleChirpPlayback({
@@ -982,16 +1002,22 @@ async function runSingleTestChirp() {
       startSample: startAt,
       vadWarmup: Boolean(el.vadWarmup?.checked || el.responderVadWarmup?.checked),
     });
+    sTest = sched.chirpStartSample;
     const det = await waitForDetection({
       target: 'A',
-      minSampleIndex: sched.chirpStartSample - 4,
-      maxSampleIndex: sched.chirpStartSample + Math.round(0.5 * state.sampleRate),
-      timeoutMs: 900,
+      minSampleIndex: sTest - 4,
+      maxSampleIndex: sTest + Math.round(0.90 * state.sampleRate),
+      timeoutMs: 1200,
     });
-    const delayMs = ((det.sampleIndex - sched.chirpStartSample) / state.sampleRate) * 1000;
+    const delayMs = ((det.sampleIndex - sTest) / state.sampleRate) * 1000;
     el.lastDetectionLine.textContent = `Test Chirp A detected · local delay ${Math.max(0, delayMs).toFixed(2)} ms · corr ${det.correlation.toFixed(3)}`;
-  } catch {
-    el.lastDetectionLine.textContent = 'Test Chirp played, but was not detected on local mic. Raise volume or check threshold.';
+  } catch (err) {
+    if (err?.lastOutOfRange && sTest !== null) {
+      const oomMs = ((err.lastOutOfRange.sampleIndex - sTest) / state.sampleRate) * 1000;
+      el.lastDetectionLine.textContent = `Test Chirp detected outside 0–900 ms window (offset ${formatSignedMs(oomMs, 1)}, corr ${err.lastOutOfRange.correlation.toFixed(3)}).`;
+    } else {
+      el.lastDetectionLine.textContent = 'Test Chirp played, but was not detected on local mic. Raise volume or check threshold.';
+    }
   } finally {
     setDetectorConfig({ target: prevTarget, lockoutSec: 0.6 });
   }
