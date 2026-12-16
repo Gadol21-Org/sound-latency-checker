@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Measure real mouth-to-ear round-trip and estimated directional audio latency across external calling apps using sample-accurate Web Audio chirp ping-pong.">
+  <title>Sound Latency Checker | Two-Party Acoustic RTT</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <div id="live-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="live-alert" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <a href="/" class="brand-link" aria-label="Sound Latency Checker Home">
+          <svg class="brand-mark" aria-hidden="true" viewBox="0 0 28 28" width="28" height="28">
+            <rect x="2" y="2" width="24" height="24" rx="6" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M7 15h3l2.2-6 3.6 10 2.2-4H21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-name">Sound Latency Checker</span>
+        </a>
+        <span id="header-role-tag" class="role-tag" hidden></span>
+        <span id="header-room-tag" class="room-tag" hidden></span>
+      </div>
+
+      <nav class="header-actions" aria-label="Session tools">
+        <a id="switch-view-link" href="/" class="btn btn-ghost btn-sm" hidden>Switch Room / Role</a>
+        <button id="copy-partner-btn" type="button" class="btn btn-secondary btn-sm" hidden>Copy Partner Link</button>
+        <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" aria-pressed="false">Theme: Auto</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="page-main" tabindex="-1">
+    <!-- Launcher View (shown when no role is selected) -->
+    <section id="launcher-view" class="launcher-shell" aria-labelledby="launcher-heading">
+      <div class="launcher-card">
+        <div class="launcher-intro">
+          <p class="eyebrow">Acoustic Ping-Pong · Zero Clock Sync Required for Exact RTT</p>
+          <h1 id="launcher-heading">Measure Real Mouth-to-Ear Calling Latency</h1>
+          <p class="lead">
+            Open this tool on two devices beside or routed through any calling app (WhatsApp, Zoom, MiroTalk, SonoBus).
+            Audio travels only through the calling app under test—never over this server.
+          </p>
+        </div>
+
+        <form id="launcher-form" class="launcher-form">
+          <div class="field-group">
+            <label for="launcher-room">Room Identifier</label>
+            <p id="launcher-room-hint" class="field-hint">
+              Both participants must enter the same room ID (letters, numbers, <code>-</code>, <code>_</code>).
+            </p>
+            <div class="room-input-row">
+              <input
+                id="launcher-room"
+                name="room"
+                type="text"
+                value="studio-1"
+                pattern="[a-zA-Z0-9_-]{1,64}"
+                maxlength="64"
+                required
+                aria-describedby="launcher-room-hint"
+                autocomplete="off"
+              >
+              <button id="random-room-btn" type="button" class="btn btn-secondary">New ID</button>
+            </div>
+          </div>
+
+          <div class="role-choice-grid">
+            <button type="submit" name="role" value="1" class="role-choice-btn role-choice-primary">
+              <span class="role-choice-title">Join as User 1 (Initiator)</span>
+              <span class="role-choice-desc">Sends 500→2500 Hz Chirp A · Orchestrates clock sync &amp; trials · Computes exact RTT</span>
+            </button>
+            <button type="submit" name="role" value="2" class="role-choice-btn">
+              <span class="role-choice-title">Join as User 2 (Responder)</span>
+              <span class="role-choice-desc">Listens for Chirp A · Waits fixed D₂ · Replies with 2500→500 Hz Chirp B</span>
+            </button>
+          </div>
+        </form>
+
+        <div class="shortcut-note">
+          <p>
+            Direct shortcuts: <a href="/user1?room=studio-1"><code>/user1</code></a> and
+            <a href="/user2?room=studio-1"><code>/user2</code></a> (or <code>/?room=&lt;id&gt;&amp;role=1|2</code>).
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Measurement Workspace View -->
+    <div id="workspace-view" class="workspace-shell" hidden>
+      <div class="workspace-title-row">
+        <div>
+          <h1 id="workspace-heading">Audio Latency Workspace</h1>
+          <p id="workspace-subtitle" class="subtitle"></p>
+        </div>
+        <div class="session-cta">
+          <button id="enable-audio-btn" type="button" class="btn btn-primary">
+            Enable Audio Session
+          </button>
+        </div>
+      </div>
+
+      <div id="warning-banner" class="alert-banner" role="alert" hidden></div>
+
+      <!-- Status Strip -->
+      <section class="status-strip" aria-label="Session status">
+        <div class="status-card">
+          <div class="status-card-header">
+            <h2>Audio Pipeline</h2>
+            <span id="audio-status-badge" class="status-badge status-idle">Inactive</span>
+          </div>
+          <p id="audio-hardware-detail" class="status-detail">
+            Click <strong>Enable Audio Session</strong> once to start a locked, zero-processing Web Audio session.
+          </p>
+          <p id="audio-constraints-detail" class="status-meta"></p>
+        </div>
+
+        <div class="status-card">
+          <div class="status-card-header">
+            <h2>WebSocket &amp; Peer</h2>
+            <span id="ws-status-badge" class="status-badge status-idle">Connecting</span>
+          </div>
+          <p id="peer-status-detail" class="status-detail">Waiting for peer status...</p>
+          <p id="clock-sync-detail" class="status-meta">NTP WS Sync: pending</p>
+        </div>
+
+        <div class="status-card">
+          <div class="status-card-header">
+            <h2>Calibration &amp; Drift</h2>
+            <span id="cal-status-badge" class="status-badge status-idle">Uncalibrated</span>
+          </div>
+          <p id="cal-summary-detail" class="status-detail">Local C: — · Partner C: —</p>
+          <p id="drift-summary-detail" class="status-meta">Post-test drift: not checked</p>
+        </div>
+      </section>
+
+      <!-- Main 2-Column Workspace -->
+      <div class="workspace-grid">
+        <!-- Left Column: Monitor, Calibration, Measurement Controls -->
+        <div class="control-column">
+          <!-- Acoustic Scope -->
+          <section class="panel" aria-labelledby="scope-heading">
+            <div class="panel-header">
+              <h2 id="scope-heading">Live Acoustic Monitor</h2>
+              <span id="detector-target-label" class="mono-pill">Detector: Idle</span>
+            </div>
+            <div class="scope-frame">
+              <canvas
+                id="scope-canvas"
+                width="760"
+                height="184"
+                role="img"
+                aria-label="Live microphone waveform and normalized cross-correlation graph"
+              ></canvas>
+            </div>
+            <dl class="meter-readout">
+              <div>
+                <dt>Input RMS</dt>
+                <dd id="meter-rms">-∞ dBFS</dd>
+              </div>
+              <div>
+                <dt>Peak</dt>
+                <dd id="meter-peak">-∞ dBFS</dd>
+              </div>
+              <div>
+                <dt>Correlation</dt>
+                <dd id="meter-corr">0.000</dd>
+              </div>
+              <div>
+                <dt>Threshold</dt>
+                <dd id="meter-thresh">0.380</dd>
+              </div>
+              <div>
+                <dt>Noise Floor</dt>
+                <dd id="meter-noise">0.055</dd>
+              </div>
+            </dl>
+            <p id="last-detection-line" class="detection-log">No chirps detected yet.</p>
+          </section>
+
+          <!-- Step 1: Self-Calibration -->
+          <section class="panel" aria-labelledby="calibration-heading">
+            <div class="panel-header">
+              <h2 id="calibration-heading">Step 1 · Local Self-Calibration</h2>
+              <span id="cal-stability-label" class="mono-pill">5 Chirps</span>
+            </div>
+            <p class="panel-note">
+              Keep the calling app <strong>muted or idle</strong> so your speaker plays directly into your own microphone.
+              The audio session remains locked through Step 2.
+            </p>
+            <div class="button-row">
+              <button id="calibrate-btn" type="button" class="btn btn-primary" disabled>
+                Calibrate (5 Chirps)
+              </button>
+              <button id="test-chirp-btn" type="button" class="btn btn-secondary" disabled>
+                Test Chirp
+              </button>
+              <button id="recalibrate-btn" type="button" class="btn btn-secondary" disabled>
+                Post-Test Drift Check
+              </button>
+            </div>
+            <div class="progress-wrap">
+              <label for="cal-progress" class="visually-hidden">Calibration progress</label>
+              <progress id="cal-progress" max="5" value="0">0 / 5</progress>
+              <span id="cal-progress-text" class="progress-text">0 / 5</span>
+            </div>
+            <div id="cal-chips" class="chip-list" aria-label="Individual calibration chirp measurements"></div>
+          </section>
+
+          <!-- Step 2: Ping-Pong Measurement Controls -->
+          <section class="panel" aria-labelledby="measurement-heading">
+            <div class="panel-header">
+              <h2 id="measurement-heading">Step 2 · Acoustic Ping-Pong Test</h2>
+              <span id="run-state-pill" class="mono-pill">Standby</span>
+            </div>
+
+            <!-- Shared Audio Controls -->
+            <div class="control-grid">
+              <div class="field-group">
+                <label for="output-gain">
+                  Output Volume: <output id="output-gain-val" for="output-gain">70%</output>
+                </label>
+                <input id="output-gain" type="range" min="5" max="100" step="1" value="70">
+              </div>
+
+              <div class="field-group">
+                <label for="detect-threshold">
+                  Correlation Threshold: <output id="detect-threshold-val" for="detect-threshold">0.38</output>
+                </label>
+                <input id="detect-threshold" type="range" min="0.25" max="0.75" step="0.01" value="0.38">
+              </div>
+            </div>
+
+            <!-- Role 1 Initiator Controls -->
+            <div id="initiator-controls" class="role-controls" hidden>
+              <div class="field-group">
+                <label for="run-label">Run Label (Calling App &amp; Network)</label>
+                <input
+                  id="run-label"
+                  type="text"
+                  list="app-presets"
+                  value="WhatsApp iPhone Wi-Fi"
+                  maxlength="80"
+                  placeholder="e.g., WhatsApp iPhone Wi-Fi, MiroTalk P2P"
+                >
+                <datalist id="app-presets">
+                  <option value="WhatsApp iPhone Wi-Fi"></option>
+                  <option value="WhatsApp Android Wi-Fi"></option>
+                  <option value="Zoom Desktop"></option>
+                  <option value="MiroTalk P2P"></option>
+                  <option value="SonoBus Low-Latency"></option>
+                  <option value="Acoustic Direct Baseline"></option>
+                </datalist>
+              </div>
+
+              <div class="control-grid control-grid-3">
+                <div class="field-group">
+                  <label for="trial-count">Trials</label>
+                  <input id="trial-count" type="number" min="1" max="50" step="1" value="10">
+                </div>
+                <div class="field-group">
+                  <label for="trial-spacing">Spacing (s)</label>
+                  <input id="trial-spacing" type="number" min="1.2" max="10" step="0.1" value="2.0">
+                </div>
+                <div class="field-group">
+                  <label for="reply-wait">Reply Wait D₂ (ms)</label>
+                  <input id="reply-wait" type="number" min="200" max="2000" step="50" value="500">
+                </div>
+              </div>
+
+              <div class="checkbox-stack">
+                <label class="checkbox-row" for="vad-warmup">
+                  <input id="vad-warmup" type="checkbox">
+                  <span>VAD Warm-up: prepend quiet 350 ms speech-band burst + 100 ms gap before chirps</span>
+                </label>
+                <label class="checkbox-row" for="refine-io-split">
+                  <input id="refine-io-split" type="checkbox">
+                  <span>Refine 1→2 / 2→1 split using browser <code>baseLatency + outputLatency</code></span>
+                </label>
+              </div>
+
+              <div class="button-row">
+                <button id="start-run-btn" type="button" class="btn btn-primary" disabled>
+                  Start Ping-Pong Run
+                </button>
+                <button id="stop-run-btn" type="button" class="btn btn-danger" disabled>
+                  Stop Run
+                </button>
+              </div>
+            </div>
+
+            <!-- Role 2 Responder Controls -->
+            <div id="responder-controls" class="role-controls" hidden>
+              <p class="panel-note">
+                Once calibrated, unmute the calling app and keep this tab in the foreground.
+                User 2 automatically replies to every detected 500→2500 Hz Chirp A with a 2500→500 Hz Chirp B after D₂.
+              </p>
+              <div class="checkbox-stack">
+                <label class="checkbox-row" for="responder-vad-warmup">
+                  <input id="responder-vad-warmup" type="checkbox">
+                  <span>Fallback local VAD Warm-up (overridden automatically when User 1 starts a run)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="progress-wrap">
+              <label for="run-progress" class="visually-hidden">Run progress</label>
+              <progress id="run-progress" max="10" value="0">0 / 10</progress>
+              <span id="run-progress-text" class="progress-text">Idle</span>
+            </div>
+          </section>
+        </div>
+
+        <!-- Right Column: Results, Trials Table, History, Checklist -->
+        <div class="results-column">
+          <!-- KPI Summary -->
+          <section class="panel" aria-labelledby="results-heading">
+            <div class="panel-header">
+              <h2 id="results-heading">Latency Results</h2>
+              <div class="export-row">
+                <button id="export-json-btn" type="button" class="btn btn-secondary btn-sm" disabled>Export JSON</button>
+                <button id="export-csv-btn" type="button" class="btn btn-secondary btn-sm" disabled>Export CSV</button>
+                <button id="copy-summary-btn" type="button" class="btn btn-ghost btn-sm" disabled>Copy Summary</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card kpi-hero">
+                <span class="kpi-label">Exact Call RTT (Median)</span>
+                <strong id="kpi-rtt-median" class="kpi-value">—</strong>
+                <span id="kpi-rtt-spread" class="kpi-sub">Min — · P95 — · IQR —</span>
+              </div>
+
+              <div class="kpi-card">
+                <span class="kpi-label">Exact Half-RTT (RTT / 2)</span>
+                <strong id="kpi-half-rtt" class="kpi-value">—</strong>
+                <span id="kpi-std-dev" class="kpi-sub">Jitter (Std Dev): —</span>
+              </div>
+
+              <div class="kpi-card">
+                <span class="kpi-label">Est. One-Way 1 → 2</span>
+                <strong id="kpi-1to2" class="kpi-value">—</strong>
+                <span id="kpi-sync-unc" class="kpi-sub">Clock sync ±—</span>
+              </div>
+
+              <div class="kpi-card">
+                <span class="kpi-label">Est. One-Way 2 → 1</span>
+                <strong id="kpi-2to1" class="kpi-value">—</strong>
+                <span id="kpi-trials-meta" class="kpi-sub">Valid: 0 / 0 · Missed: 0</span>
+              </div>
+            </div>
+
+            <!-- Per-Trial Table -->
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption>Per-trial acoustic ping-pong measurements</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Exact RTT</th>
+                    <th scope="col">RTT / 2</th>
+                    <th scope="col">Est. 1→2</th>
+                    <th scope="col">Est. 2→1</th>
+                    <th scope="col">D₂</th>
+                    <th scope="col">Corr₂ / Corr₁</th>
+                  </tr>
+                </thead>
+                <tbody id="trials-tbody">
+                  <tr>
+                    <td colspan="8" class="empty-cell">No trials recorded yet. Calibrate both devices and start a run.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Saved Runs History -->
+          <section class="panel" aria-labelledby="history-heading">
+            <div class="panel-header">
+              <h2 id="history-heading">Saved Runs Comparison</h2>
+              <div class="export-row">
+                <button id="export-all-csv-btn" type="button" class="btn btn-secondary btn-sm" disabled>Export All CSV</button>
+                <button id="clear-history-btn" type="button" class="btn btn-ghost btn-sm" disabled>Clear</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption>Stored labeled runs for app-to-app comparison</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Label</th>
+                    <th scope="col">Valid</th>
+                    <th scope="col">RTT Med</th>
+                    <th scope="col">P95 / IQR</th>
+                    <th scope="col">1→2 / 2→1</th>
+                    <th scope="col">Drift</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="history-tbody">
+                  <tr>
+                    <td colspan="7" class="empty-cell">Completed runs save locally in this browser for comparison.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Operator Guidelines Checklist -->
+          <section class="panel" aria-labelledby="checklist-heading">
+            <h2 id="checklist-heading" class="visually-hidden">Operator Guidelines Checklist</h2>
+            <details class="checklist-disclosure" open>
+              <summary>Operator Guidelines Checklist (Read Before Testing)</summary>
+              <div class="checklist-body">
+                <label class="checkbox-row" for="chk-mobile">
+                  <input id="chk-mobile" type="checkbox">
+                  <span>
+                    <strong>Mobile apps (WhatsApp on iOS/Android):</strong> Open this site on a separate laptop/device
+                    placed ~10 cm from the phone under test (mobile OSes block concurrent mic/speaker across apps).
+                  </span>
+                </label>
+                <label class="checkbox-row" for="chk-hardware">
+                  <input id="chk-hardware" type="checkbox">
+                  <span>
+                    <strong>Same hardware, no Bluetooth:</strong> Use built-in mic + built-in speaker or one USB audio interface
+                    for both input and output on the measuring device. Never use Bluetooth headphones/mics.
+                  </span>
+                </label>
+                <label class="checkbox-row" for="chk-foreground">
+                  <input id="chk-foreground" type="checkbox">
+                  <span>
+                    <strong>Foreground &amp; AC power:</strong> Keep this browser tab active in the foreground and the laptop
+                    plugged into power so OS timer throttling and buffer resizing do not shift offsets.
+                  </span>
+                </label>
+                <label class="checkbox-row" for="chk-cal-order">
+                  <input id="chk-cal-order" type="checkbox">
+                  <span>
+                    <strong>Calibration order:</strong> Run <em>Calibrate (5 Chirps)</em> with the calling app muted/idle,
+                    confirm spread &le; 2.0 ms, then unmute the call and run <em>Start Ping-Pong Run</em>.
+                  </span>
+                </label>
+                <label class="checkbox-row" for="chk-drift">
+                  <input id="chk-drift" type="checkbox">
+                  <span>
+                    <strong>Post-test verification:</strong> Mute the calling app again after the run and click
+                    <em>Post-Test Drift Check</em> to confirm browser offset stayed within &plusmn;1.5 ms.
+                  </span>
+                </label>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      Two-Party Acoustic Latency Tool · Sample-accurate <code>AudioWorkletProcessor</code> + normalized quadrature chirp cross-correlation.
+    </p>
+  </footer>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
