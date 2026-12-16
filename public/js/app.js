@@ -519,6 +519,9 @@ async function enableAudioSession() {
   el.audioStatusBadge.textContent = 'Starting';
   el.audioStatusBadge.className = 'status-badge status-warn';
 
+  let ctx = null;
+  let stream = null;
+
   try {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       throw new Error(
@@ -526,15 +529,25 @@ async function enableAudioSession() {
       );
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    ctx = new AudioCtx({ latencyHint: 'interactive' });
+    // Trigger resume inside the user gesture before awaiting the mic permission prompt
+    const resumePromise = ctx.state === 'suspended' ? ctx.resume().catch(() => {}) : Promise.resolve();
+
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
         channelCount: 1,
-        sampleRate: 48000,
+        sampleRate: { ideal: ctx.sampleRate },
       },
     });
+
+    await resumePromise;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
 
     const track = stream.getAudioTracks()[0];
     const settings = track.getSettings ? track.getSettings() : {};
@@ -555,14 +568,17 @@ async function enableAudioSession() {
         `Browser reported audio processing still enabled (${activeProc.join(', ')}). Results may be filtered.`
       );
     }
+    if (
+      typeof settings.sampleRate === 'number' &&
+      Number.isFinite(settings.sampleRate) &&
+      settings.sampleRate !== ctx.sampleRate
+    ) {
+      warnings.push(
+        `Mic sample rate (${settings.sampleRate} Hz) differs from output (${ctx.sampleRate} Hz); browser resampling may increase drift.`
+      );
+    }
     state.hardwareWarnings = warnings;
     updateWarningBanner();
-
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx({ latencyHint: 'interactive' });
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
 
     await ctx.audioWorklet.addModule('/js/audio-worklet.js');
 
@@ -632,6 +648,7 @@ async function enableAudioSession() {
       `AEC:${settings.echoCancellation === false ? 'off' : String(settings.echoCancellation ?? 'n/a')}`,
       `NS:${settings.noiseSuppression === false ? 'off' : String(settings.noiseSuppression ?? 'n/a')}`,
       `AGC:${settings.autoGainControl === false ? 'off' : String(settings.autoGainControl ?? 'n/a')}`,
+      typeof settings.sampleRate === 'number' ? `Mic:${settings.sampleRate} Hz` : null,
       state.outLatMs !== null ? `OutLat:${state.outLatMs.toFixed(1)} ms` : null,
     ]
       .filter(Boolean)
@@ -641,6 +658,12 @@ async function enableAudioSession() {
     refreshControlStates();
     announce('Audio session enabled and locked.');
   } catch (err) {
+    if (stream) {
+      for (const track of stream.getTracks()) track.stop();
+    }
+    if (ctx && ctx.state !== 'closed') {
+      ctx.close().catch(() => {});
+    }
     el.enableAudioBtn.disabled = false;
     el.enableAudioBtn.textContent = 'Enable Audio Session';
     el.audioStatusBadge.textContent = 'Error';
